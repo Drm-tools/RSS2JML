@@ -1,0 +1,12 @@
+[project]
+name = "rss2jml"
+version = "0.1.0"
+description = "Convert RSS feeds to Journaline JML"
+requires-python = ">=3.8"
+dependencies = []
+
+[dependency-groups]
+dev = ["coverage>=7.6"]
+
+[tool.uv]
+package = false
