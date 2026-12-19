@@ -4,10 +4,13 @@
 A python script to create JML from RSS feeds
 
 ## Use
-    encode  FEED.xml|URL  OUTDIR   RSS 2.0  -> JML objects + TOC block(s)
-    decode  OUTDIR  [-o feed.xml]  JML objects -> RSS 2.0
-    dump    OUTDIR                 print the object tree
+RSS 2.0  -> JML objects + TOC block(s):
+    encode  FEED.xml|URL  OUTDIR
+JML objects -> RSS 2.0:
+    decode  OUTDIR  [-o feed.xml]
+print the object tree:
+    dump    OUTDIR
 
 ## Details
 
-    see MAPPING.md for the element-by-element table.
+see MAPPING.md for the element-by-element table.
