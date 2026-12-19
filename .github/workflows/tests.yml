@@ -19,8 +19,9 @@ jobs:
       - run: uv sync --locked --group dev
       - run: uv run --locked --group dev coverage run --branch --source=rss_jml -m unittest discover -v
       - run: uv run --locked --group dev coverage report
-      - run: uv run --locked --group dev coverage xml
-      - uses: codecov/codecov-action@v5
+      - run: uv run --locked --group dev coverage json
+      - uses: H3nSte1n/coverage-badge-creator@v2
         with:
-          files: coverage.xml
-          fail_ci_if_error: true
+          format: coverage-py
+          coverage-file-path: ./coverage.json
+          commit: true
