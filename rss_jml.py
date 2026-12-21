@@ -4,6 +4,7 @@ rss_jml.py - executable mapping between RSS 2.0 and ETSI TS 102 979 V1.1.1
 (Journaline) JML objects.
 
     encode  FEED.xml|URL  OUTDIR   RSS 2.0  -> JML objects + TOC block(s)
+    wscs    FEED.xml|URL  FILE     single DRM packet carousel for mdigen PacketFile
     decode  OUTDIR  [-o feed.xml]  JML objects -> RSS 2.0
     dump    OUTDIR                 print the object tree
     (see MAPPING.md for the element-by-element table)
@@ -33,6 +34,7 @@ import json
 import re
 import struct
 import sys
+import tempfile
 import zlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -89,6 +91,7 @@ class Options:
     about_label: str = "About this feed"
     more_label: str = "More..."
     toc_block_max: int = MAX_OBJECT      # lowered by tests to force fragments
+    extras: bool = True                  # private RSS round-trip metadata
 
 
 @dataclass
@@ -619,7 +622,7 @@ def make_item_object(oid: int, it: Item, chan_lang: str, opts: Options, notes: l
             ds.append(_link_ds(it.link, LABEL_LINK))
         if it.comments:
             ds.append(_link_ds(it.comments, LABEL_COMMENTS))
-        if ex and with_extras:
+        if opts.extras and ex and with_extras:
             ds.append(_extras_ds(ex))
         body = d + (BR + trailer if d and trailer else "")
         return JmlObject(oid, otype, False, title=title, body=body if otype == T_PLAIN else "", ds=ds)
@@ -645,7 +648,7 @@ def make_about_object(ch: Channel, chan_lang: str, opts: Options, notes: list) -
             ds.append(l3)
         if ch.link:
             ds.append(_link_ds(ch.link, LABEL_LINK))
-        if with_extras:
+        if opts.extras and with_extras:
             ds.append(_extras_ds(ex))
         body = d + (BR + cr if d and cr else (cr if cr else ""))
         return JmlObject(ABOUT_ID, T_PLAIN, True, title=title, body=body, ds=ds)
@@ -773,7 +776,7 @@ def rss_to_service(data: bytes, state: Optional[dict] = None, opts: Optional[Opt
             pg.append((page_ids[i + 1], opts.more_label))
         ex = {"k": "root" if i == 0 else "page", "v": 1}
         o = make_menu(page_ids[i], soft_wrap(title) if opts.wordbreaks else title, pg,
-                      [_extras_ds(ex)], True, opts)
+                      [_extras_ds(ex)] if opts.extras else [], True, opts)
         objs.append(o)
     encoded = {o.oid: _finalize(o, state, opts) for o in objs}
     try:
@@ -961,6 +964,42 @@ def rss_bytes(rss: ET.Element) -> bytes:
 # --------------------------------------------------------------------------
 # Files / CLI
 # --------------------------------------------------------------------------
+def drm_packets(groups, length: int, packet_id: int):
+    """Split each MSC data group into a DRM data unit (wscs PacketEncoder)."""
+    if not 1 <= length <= 255 or not 0 <= packet_id <= 3:
+        raise ValueError("packet length must be 1..255 and packet ID 0..3")
+    ci = 0
+    for group in groups:
+        for pos in range(0, len(group), length):
+            chunk = group[pos:pos + length]
+            header = (packet_id << 4) | ci
+            if pos == 0:
+                header |= 0x80  # first
+            if pos + length >= len(group):
+                header |= 0x40  # last
+            if len(chunk) < length:
+                header |= 0x08  # first payload byte gives the useful byte count
+                chunk = (bytes([len(chunk)]) + chunk).ljust(length, b"\0")
+            packet = bytes([header]) + chunk
+            yield packet + struct.pack(">H", crc16(packet))
+            ci = (ci + 1) & 7
+
+
+def write_wscs(svc: Service, path: Path, length: int, packet_id: int):
+    def groups():
+        for i, (_, obj) in enumerate(sorted(svc.objects.items())):
+            yield datagroup(obj, 0, i)
+        for i, block in enumerate(svc.toc):
+            yield datagroup(block, 6, i)
+
+    # Publish only a complete carousel. PacketFile keeps its open file until restart.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / "carousel"
+        with staged.open("wb") as stream:
+            stream.writelines(drm_packets(groups(), length, packet_id))
+        staged.replace(path)
+
+
 def write_service(svc: Service, outdir: Path, datagroups=False):
     outdir.mkdir(parents=True, exist_ok=True)
     for f in list(outdir.glob("*.jml")) + list(outdir.glob("*.dg")) + [outdir / "toc.bin"]:
@@ -1049,17 +1088,22 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("encode")
-    e.add_argument("src")
-    e.add_argument("outdir")
-    e.add_argument("--state", help="JSON file keeping revision indices between runs")
+    w = sub.add_parser("wscs", help="write a looping PacketFile for mdigen")
+    for parser in (e, w):
+        parser.add_argument("src")
+        parser.add_argument("--state", help="JSON file keeping revision indices between runs")
+        parser.add_argument("--max-items", type=int, default=300)
+        parser.add_argument("--no-compress", action="store_true")
+        parser.add_argument("--no-lang", action="store_true")
+        parser.add_argument("--no-wordbreaks", action="store_true")
+        parser.add_argument("--no-intro", action="store_true")
+        parser.add_argument("--about-label", default="About this feed")
+        parser.add_argument("--more-label", default="More...")
+    e.add_argument("dest", metavar="outdir")
     e.add_argument("--datagroups", action="store_true", help="wrap in MSC data groups (.dg)")
-    e.add_argument("--max-items", type=int, default=300)
-    e.add_argument("--no-compress", action="store_true")
-    e.add_argument("--no-lang", action="store_true")
-    e.add_argument("--no-wordbreaks", action="store_true")
-    e.add_argument("--no-intro", action="store_true")
-    e.add_argument("--about-label", default="About this feed")
-    e.add_argument("--more-label", default="More...")
+    w.add_argument("dest", metavar="file")
+    w.add_argument("--packet-length", type=int, default=94, help="payload bytes (default 94)")
+    w.add_argument("--packet-id", type=int, default=1, help="component index (default 1)")
     d = sub.add_parser("decode")
     d.add_argument("dir")
     d.add_argument("-o", "--output")
@@ -1067,19 +1111,29 @@ def main(argv=None) -> int:
     u.add_argument("dir")
     a = ap.parse_args(argv)
 
-    if a.cmd == "encode":
+    if a.cmd in ("encode", "wscs"):
+        broadcast = a.cmd == "wscs"
+        if broadcast:
+            if not 1 <= a.packet_length <= 255 or not 0 <= a.packet_id <= 3:
+                w.error("packet length must be 1..255 and packet ID 0..3")
+            if any(Path(a.dest).resolve() == Path(name).resolve()
+                   for name in (a.src, a.state) if name):
+                w.error("output must differ from the feed and state files")
         opts = Options(max_items=a.max_items, compress=not a.no_compress, lang=not a.no_lang,
                        wordbreaks=not a.no_wordbreaks, intro=not a.no_intro,
-                       about_label=a.about_label, more_label=a.more_label)
+                       about_label=a.about_label, more_label=a.more_label, extras=not broadcast)
         st = {}
         if a.state and Path(a.state).exists():
             st = json.loads(Path(a.state).read_text())
         svc = rss_to_service(_load_source(a.src), st, opts)
-        write_service(svc, Path(a.outdir), a.datagroups)
+        if broadcast:
+            write_wscs(svc, Path(a.dest), a.packet_length, a.packet_id)
+        else:
+            write_service(svc, Path(a.dest), a.datagroups)
         if a.state:
             Path(a.state).write_text(json.dumps(svc.state, indent=1))
         tot = sum(len(b) for b in svc.objects.values())
-        print(f"{len(svc.objects)} objects, {tot} bytes, {len(svc.toc)} TOC block(s) -> {a.outdir}")
+        print(f"{len(svc.objects)} objects, {tot} bytes, {len(svc.toc)} TOC block(s) -> {a.dest}")
         for n in svc.notes:
             print("note:", n, file=sys.stderr)
         return 0

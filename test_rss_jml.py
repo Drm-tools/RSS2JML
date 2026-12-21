@@ -1,3 +1,4 @@
+import binascii
 import json
 import struct
 import tempfile
@@ -262,6 +263,73 @@ class Text(unittest.TestCase):
         blocks, ds = J.parse_content(c)
         self.assertEqual(ds, [])
         self.assertEqual([b[0] for b in blocks], [J.C_TITLE, J.C_BODY])
+
+
+class Wscs(unittest.TestCase):
+    def test_packet_boundaries(self):
+        packets = list(J.drm_packets([b"abcd", b"abcdefg", b"x"], 4, 2))
+        self.assertEqual([p[:-2] for p in packets], [
+            b"\xe0abcd", b"\xa1abcd", b"\x6a\x03efg", b"\xeb\x01x\0\0"])
+        for length, pid in [(0, 0), (256, 0), (94, -1), (94, 4)]:
+            with self.assertRaises(ValueError):
+                list(J.drm_packets([b"x"], length, pid))
+
+    def test_packet_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst, state = (Path(tmp) / s for s in ("feed.xml", "news.pkt", "state.json"))
+            src.write_bytes(SAMPLE.encode())
+            args = ["wscs", str(src), str(dst), "--state", str(state),
+                    "--packet-length", "13", "--packet-id", "3"]
+            self.assertEqual(J.main(args), 0)
+            raw = dst.read_bytes()
+            self.assertTrue(state.exists())
+            self.assertEqual(J.main(args), 0)
+            self.assertEqual(dst.read_bytes(), raw)
+
+        # Reassemble the receiver side independently of the packet writer.
+        self.assertEqual(len(raw) % 16, 0)
+        self.assertGreater(len(raw), 8 * 16)
+        objects, entries, group = {}, [], bytearray()
+        for i in range(0, len(raw), 16):
+            packet = raw[i:i + 16]
+            h = packet[0]
+            self.assertEqual(h & 0x37, 0x30 | ((i // 16) % 8))
+            self.assertEqual(bool(h & 0x80), not group)
+            self.assertEqual(binascii.crc_hqx(packet[:-2], 0xffff) ^ 0xffff,
+                             int.from_bytes(packet[-2:], "big"))
+            if h & 8:
+                self.assertTrue(h & 0x40)
+                self.assertLess(packet[1], 13)
+                group.extend(packet[2:2 + packet[1]])
+            else:
+                group.extend(packet[1:-2])
+            if h & 0x40:
+                typ, data = J.undatagroup(bytes(group))
+                group.clear()
+                if typ == 0:
+                    obj = J.parse_object(data)
+                    self.assertIsNone(J.extras_of(obj))
+                    objects[obj.oid] = data
+                else:
+                    self.assertEqual(typ, 6)
+                    entries.extend(J.parse_toc(data)["entities"])
+        self.assertFalse(group)
+        self.assertEqual(objects, J.rss_to_service(SAMPLE.encode(), opts=J.Options(extras=False)).objects)
+        self.assertEqual(entries, [(oid, data[2]) for oid, data in objects.items()])
+
+    def test_default_packet_file_and_failed_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "feed.xml", Path(tmp) / "news.pkt"
+            src.write_bytes(SAMPLE.encode())
+            args = ["wscs", str(src), str(dst)]
+            J.main(args)
+            raw = dst.read_bytes()
+            self.assertEqual(len(raw) % 97, 0)
+            self.assertEqual(raw[0] & 0xb0, 0x90)
+            src.write_bytes(b"<feed/>")
+            with self.assertRaises(ValueError):
+                J.main(args)
+            self.assertEqual(dst.read_bytes(), raw)
 
 
 class Cli(unittest.TestCase):
