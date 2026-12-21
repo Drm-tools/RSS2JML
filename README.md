@@ -63,5 +63,7 @@ to save bandwidth. Keep using `encode` for reversible directory output and
 use separate state files for the two modes.
 
 Run the same command after updating the feed. The writer replaces the file
-atomically. Restart mdigen to pick up the replacement because PacketFile
-loops on its open file descriptor.
+atomically. With [live PacketFile updates](https://github.com/Drm-tools/wscs/pull/6),
+mdigen switches to the validated replacement at a carousel boundary and
+keeps playing the previous version if validation fails. Older versions of
+mdigen need a restart to open the replacement.
